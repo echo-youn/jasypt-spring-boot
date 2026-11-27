@@ -1,6 +1,6 @@
 # JitPack build settings for this fork (Spring Boot 4.2 support, upstream PR #439).
-# JDK 17 matches java.version in pom.xml; only the library and the starter are published.
+# JDK 25 matches java.version in pom.xml; only the library and the starter are published.
 jdk:
-  - openjdk17
+  - openjdk25
 install:
   - mvn -B install -pl jasypt-spring-boot,jasypt-spring-boot-starter -am -DskipTests

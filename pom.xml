@@ -12,7 +12,7 @@
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <java.version>17</java.version>
+        <java.version>25</java.version>
         <spring.boot.version>4.0.9</spring.boot.version>
         <spring.cloud.version>2025.1.4</spring.cloud.version>
         <jasypt.version>1.9.3</jasypt.version>
@@ -108,6 +108,8 @@
                     <configuration>
                         <source>${java.version}</source>
                         <target>${java.version}</target>
+                        <!-- JDK 23+ no longer runs annotation processors (Lombok) implicitly -->
+                        <proc>full</proc>
                     </configuration>
                 </plugin>
                 <plugin>
