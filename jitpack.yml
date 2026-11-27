@@ -1,6 +1,7 @@
 # JitPack build settings for this fork (Spring Boot 4.2 support, upstream PR #439).
 # JDK 25 matches java.version in pom.xml; only the library and the starter are published.
+# Uses the Maven Wrapper: some JitPack build images ship a Maven older than 3.6.3, which the compiler plugin rejects.
 jdk:
   - openjdk25
 install:
-  - mvn -B install -pl jasypt-spring-boot,jasypt-spring-boot-starter -am -DskipTests
+  - ./mvnw -B install -pl jasypt-spring-boot,jasypt-spring-boot-starter -am -DskipTests
