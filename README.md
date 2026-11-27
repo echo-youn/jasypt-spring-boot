@@ -1,4 +1,15 @@
 # jasypt-spring-boot
+
+> [!WARNING]
+> **Temporary fork.** This is a stop-gap build of [ulisesbocchio/jasypt-spring-boot](https://github.com/ulisesbocchio/jasypt-spring-boot) for Spring Boot 4.2, to be used only until the official project ships a release that supports it.
+>
+> - The official `4.0.4` fails to start on Spring Boot 4.2 (`NoClassDefFoundError: org/springframework/boot/env/EnvironmentPostProcessor`).
+> - This fork contains upstream PR [#439](https://github.com/ulisesbocchio/jasypt-spring-boot/pull/439) as is, plus build settings only (Java 25, Maven Wrapper, `jitpack.yml`).
+> - Releases: `5.0.2` (Java 25+) and `5.0.0` (Java 17+), same code. Get them from JitPack: `com.github.echo-youn.jasypt-spring-boot:jasypt-spring-boot-starter:<version>`.
+> - Once the official project releases Spring Boot 4.2 support, switch back to `com.github.ulisesbocchio` and stop using this fork. It will not be maintained beyond that.
+>
+> 임시 fork입니다. 공식 jasypt-spring-boot가 Spring Boot 4.2를 지원하는 버전을 내기 전까지만 쓰는 임시 버전이며, 공식 릴리스가 나오면 공식 좌표로 되돌립니다.
+
 **[Jasypt](http://www.jasypt.org)** integration for Spring Boot 3.5+
 
 **Requirements:** Java 17+ and Spring Boot 3.5+
