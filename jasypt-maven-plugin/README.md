@@ -24,11 +24,51 @@ Add the plugin to your `pom.xml`:
     <plugin>
       <groupId>com.github.ulisesbocchio</groupId>
       <artifactId>jasypt-maven-plugin</artifactId>
-      <version>4.0.0-SNAPSHOT</version>
+      <version>6.1.1</version>
     </plugin>
   </plugins>
 </build>
 ```
+
+## Standalone CLI
+
+The `jasypt-cli` module provides an executable `-exec` jar for environments where Maven is not available. Build it from
+the repository with:
+
+```bash
+mvn -pl jasypt-cli -am package
+```
+
+Then run the same file and value operations without a Maven project. These examples use the 6.1.4-SNAPSHOT build.
+Before modifying a file, check that your installed CLI's `--help` lists `--password-env`:
+
+```bash
+java -jar jasypt-cli-6.1.4-SNAPSHOT-exec.jar --help
+java -jar jasypt-cli-6.1.4-SNAPSHOT-exec.jar encrypt \
+  --file ./config/application.properties \
+  --password-env JASYPT_ENCRYPTOR_PASSWORD
+java -jar jasypt-cli-6.1.4-SNAPSHOT-exec.jar decrypt-value \
+  --password-env JASYPT_ENCRYPTOR_PASSWORD \
+  --value "ENC(encrypted_value)"
+```
+
+The CLI supports `encrypt`, `decrypt`, `encrypt-value`, `decrypt-value`, `reencrypt`, and `upgrade`. `encrypt` modifies
+the selected file only when its contents change; `decrypt` prints the result and leaves the file untouched. Use
+`--config` to load Spring configuration, or use `--password-env NAME` to read the current password from an environment
+variable instead of placing it in the process command line. For `reencrypt`, `--old-password-env NAME` reads the
+previous password from an environment variable. Each environment option conflicts with its corresponding legacy
+literal option (`--password` or `--old-password`); those literal options remain supported for compatibility.
+An explicitly selected `--password-env` value takes precedence over Spring configuration, system properties, and
+other environment variables. The legacy `--password` retains its existing default-property precedence.
+Environment variables can still be inherited or inspected according to the operating system's process controls. The
+full option list is available by running the CLI with `--help`.
+
+**Important:** `--password-env` and `--old-password-env` use the environment value literally, including `${...}`.
+An ordinary Spring application may resolve `${...}` in its environment-supplied password while binding configuration,
+so its effective password can differ and it may be unable to decrypt CLI ciphertext. Avoid placeholder syntax in
+these passwords, or verify interoperability with the actual application before modifying files. Keep a backup before
+using an in-place operation. For `reencrypt`, `--old-password-env` must contain the **effective password used to
+create the existing ciphertext**, which may be the expanded value rather than the original environment string.
 
 ## Configuration
 
@@ -39,18 +79,38 @@ The plugin uses the same configuration properties as jasypt-spring-boot. You can
 - Spring Boot configuration files (`application.properties`, `application.yml`)
 - Command line arguments
 
+### How the plugin reads your project's configuration
+
+Each goal starts a small Spring Boot application inside Maven and asks it for the encryptor. That application loads the
+Spring Boot configuration files in `./src/main/resources/` of the directory Maven is run from, with the active profiles,
+so `jasypt.encryptor.*` settings in your `application.properties` or `application.yml` are picked up. The directory does
+not have to exist.
+
+- To read the configuration from somewhere else, set `spring.config.location`:
+  `mvn jasypt:encrypt -Dspring.config.location=file:./config/ -Djasypt.plugin.path=file:config/application.properties`
+- `spring.main.*` and `logging.*` settings in those files are meant for your application and are not applied to the
+  plugin's. For example `spring.main.web-application-type=servlet`, `logging.config` or `logging.file.name` have no
+  effect on the goals. Maven does the logging; `mvn -X` shows the debug output.
+- Your application's classes and dependencies are not on the plugin's class path. A custom `StringEncryptor` bean of
+  your application is not used.
+
 ### Common Configuration Properties
 
 | Property | Description | Default |
 |----------|-------------|---------|
 | `jasypt.encryptor.password` | Encryption password | Required |
 | `jasypt.encryptor.algorithm` | Encryption algorithm | `PBEWITHHMACSHA512ANDAES_256` |
-| `jasypt.encryptor.key-obtention-iterations` | Key obtention iterations | `1000` |
+| `jasypt.encryptor.key-obtention-iterations` | Key obtention iterations | `210000` for HMAC-SHA512 algorithms, `600000` otherwise (`1000` before 6.0) |
 | `jasypt.encryptor.pool-size` | Encryptor pool size | `1` |
-| `jasypt.encryptor.provider-name` | Security provider name | `SunJCE` |
-| `jasypt.encryptor.salt-generator-classname` | Salt generator class | `org.jasypt.salt.RandomSaltGenerator` |
-| `jasypt.encryptor.iv-generator-classname` | IV generator class | `org.jasypt.iv.RandomIvGenerator` |
+| `jasypt.encryptor.provider-name` | Security provider name | none (the JVM picks the provider) |
+| `jasypt.encryptor.provider-class-name` | Security provider class, see [Using Another Security Provider](#using-another-security-provider-bouncy-castle) | none |
+| `jasypt.encryptor.salt-generator-classname` | Salt generator class | `com.ulisesbocchio.jasyptspringboot.encryptor.SecureRandomSaltGenerator` |
+| `jasypt.encryptor.iv-generator-classname` | IV generator class | `com.ulisesbocchio.jasyptspringboot.encryptor.SecureRandomIvGenerator` |
 | `jasypt.encryptor.string-output-type` | Output encoding | `base64` |
+
+The defaults are those of jasypt-spring-boot 6.0.0. To read values written with 5.0.x defaults, use the `upgrade`
+goal's `jasypt.plugin.old.major-version=5` setting. All properties are listed in the
+[Configuration properties reference](../README.md#configuration-properties-reference) of the main README.
 
 ### Asymmetric Encryption Properties
 
@@ -75,6 +135,7 @@ mvn jasypt:encrypt -Djasypt.encryptor.password="mypassword"
 
 **Parameters:**
 - `jasypt.plugin.path` - File path (default: `file:src/main/resources/application.properties`)
+- `jasypt.plugin.encoding` - Encoding of the file, see [File Encoding](#file-encoding)
 
 **Example:**
 ```properties
@@ -87,6 +148,45 @@ database.password=ENC(encrypted_value_here)
 regular.property=normalvalue
 ```
 
+Only the placeholders are replaced; the rest of the file is kept as it is. If there is nothing to encrypt, the file is
+not written at all.
+
+#### Values that contain `)`
+
+A placeholder ends at the first suffix (`)`) after its prefix, wherever it is on the line. What follows it, such as a
+closing quote, a comment or more text, is kept as it is:
+
+```yaml
+password: "DEC(aaa)"   # rotate (monthly)
+```
+
+becomes `password: "ENC(...)"   # rotate (monthly)`.
+
+A value that itself contains the suffix is therefore **not supported** with the default placeholders:
+`password=DEC(aaa)bbb)` is encrypted as the value `aaa`, and `bbb)` stays in the file in plain text. For such a value
+choose a prefix and suffix that cannot appear in your values, for example:
+
+```bash
+mvn jasypt:encrypt -Djasypt.encryptor.password="mypassword" \
+  -Djasypt.plugin.decrypt.prefix="DEC[[" -Djasypt.plugin.decrypt.suffix="]]"
+```
+
+The prefixes and suffixes of all goals can be changed with `jasypt.plugin.encrypt.prefix`, `jasypt.plugin.encrypt.suffix`,
+`jasypt.plugin.decrypt.prefix` and `jasypt.plugin.decrypt.suffix`. If you change the encrypt prefix or suffix, configure
+your application with the same `jasypt.encryptor.property.prefix` and `jasypt.encryptor.property.suffix`.
+
+Alternatively, encode the plaintext as Base64 so the encoded value cannot contain the default suffix:
+
+```properties
+password=DEC(base64:YWFhKWJiYg==)
+```
+
+The plugin decodes the `base64:` marker before encrypting, so this encrypts `aaa)bbb`. The marker is supported for
+`jasypt:encrypt` and `jasypt:encrypt-value`; invalid Base64 or malformed UTF-8 is rejected before writing.
+The decoded text is not decoded a second time. For literal text beginning with `base64:`, Base64-encode the whole
+literal string and use the marker once. Decryption and re-encryption of existing ciphertext do not interpret markers.
+Base64 is only encoding: the marked plaintext still needs protection.
+
 ### decrypt
 
 Decrypts properties marked with `ENC(...)` and displays the result (does not modify files).
@@ -97,6 +197,7 @@ mvn jasypt:decrypt -Djasypt.encryptor.password="mypassword"
 
 **Parameters:**
 - `jasypt.plugin.path` - File path (default: `file:src/main/resources/application.properties`)
+- `jasypt.plugin.encoding` - Encoding of the file, see [File Encoding](#file-encoding)
 
 ### encrypt-value
 
@@ -108,6 +209,9 @@ mvn jasypt:encrypt-value -Djasypt.encryptor.password="mypassword" -Djasypt.plugi
 
 **Parameters:**
 - `jasypt.plugin.value` - The value to encrypt (required)
+
+If the value starts with the configured plaintext prefix, it is unwrapped only when it
+also ends with the configured plaintext suffix; otherwise the value is encrypted unchanged.
 
 **Example:**
 ```bash
@@ -126,6 +230,9 @@ mvn jasypt:decrypt-value -Djasypt.encryptor.password="mypassword" -Djasypt.plugi
 **Parameters:**
 - `jasypt.plugin.value` - The encrypted value to decrypt (required)
 
+The encrypted prefix and suffix are removed only when both are present; an unclosed prefix
+is treated as part of the value.
+
 ### reencrypt
 
 Re-encrypts a file using old configuration to decrypt and new configuration to encrypt.
@@ -142,16 +249,24 @@ mvn jasypt:reencrypt -Djasypt.plugin.old.password="oldpassword" -Djasypt.encrypt
 - `private-key-format` - Old key format
 - And other encryption properties...
 
+Every `ENC(...)` value is decrypted with the old configuration and encrypted again with the new one. `DEC(...)`
+placeholders that are still in the file are encrypted with the new configuration as well. The file is only written if
+all values could be decrypted.
+
 ### upgrade
 
-Upgrades encrypted properties from an older version's default configuration to the current defaults.
+Upgrades encrypted properties from an older version's default configuration to the current defaults: the values are
+decrypted with the defaults of the version given and encrypted again with the current ones.
 
 ```bash
 mvn jasypt:upgrade -Djasypt.encryptor.password="mypassword"
 ```
 
 **Parameters:**
-- `jasypt.plugin.old.major-version` - Version to upgrade from (default: `2`)
+- `jasypt.plugin.old.major-version` - Version to upgrade from: `5`, `4` or `3` (the default is `5`) for values encrypted
+  with the key derivation defaults of versions before 6.0, `2` for values encrypted with the 2.x defaults
+
+See [Re-encrypt existing values](../README.md#re-encrypt-existing-values) for what the goal can and cannot convert.
 
 ### load
 
@@ -185,6 +300,20 @@ mvn jasypt:encrypt -Djasypt.plugin.path="file:src/main/resources/application.yml
 mvn jasypt:encrypt -Djasypt.plugin.path="file:src/test/resources/application-test.properties"
 ```
 
+## File Encoding
+
+`encrypt`, `decrypt`, `reencrypt` and `upgrade` read and write the file in the encoding given by `jasypt.plugin.encoding`.
+It defaults to the project's `project.build.sourceEncoding`, and to UTF-8 if the project does not set one. The default
+encoding of the JVM (`file.encoding`) is not used, so the result is the same on every machine.
+
+```bash
+mvn jasypt:encrypt -Djasypt.plugin.encoding=ISO-8859-1 -Djasypt.encryptor.password="mypassword"
+```
+
+If the file contains bytes that are not valid in that encoding, the goal fails and leaves the file untouched instead of
+writing it back garbled. `load` reads the file as a Java properties file (ISO-8859-1 with `\uXXXX` escapes), like Spring
+Boot does.
+
 ## Spring Profiles
 
 You can use Spring profiles when running the plugin:
@@ -207,13 +336,74 @@ Using PEM format keys:
 
 ```bash
 mvn jasypt:encrypt-value \
-  -Dspring.config.location="file:src/main/resources/application.yml" \
   -Djasypt.encryptor.public-key-format="PEM" \
   -Djasypt.encryptor.public-key-location="file:src/main/resources/publickey.pem" \
   -Djasypt.plugin.value="valueToEncrypt"
 ```
 
+## Using Another Security Provider (Bouncy Castle)
+
+The plugin runs with its own class path, so a JCE provider that your application uses has to be added to the plugin as
+well. Add it as a dependency of the plugin and name it with `jasypt.encryptor.provider-class-name`:
+
+```xml
+<plugin>
+  <groupId>com.github.ulisesbocchio</groupId>
+  <artifactId>jasypt-maven-plugin</artifactId>
+  <version>...</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bcprov-jdk18on</artifactId>
+      <version>...</version>
+    </dependency>
+  </dependencies>
+</plugin>
+```
+
+```bash
+mvn jasypt:encrypt-value \
+  -Djasypt.encryptor.password="mypassword" \
+  -Djasypt.encryptor.provider-class-name=org.bouncycastle.jce.provider.BouncyCastleProvider \
+  -Djasypt.encryptor.algorithm=PBEWITHSHA256AND256BITAES-CBC-BC \
+  -Djasypt.plugin.value="valueToEncrypt"
+```
+
+Use the same provider and algorithm settings in your application. They can also be put in `application.properties`, where
+both the plugin and the application read them.
+
+## Logging and sensitive values
+
+Version 6.0.0 does not echo input values in the plugin's conversion logs. DEBUG messages identify a
+simple property key and line number when available, otherwise only the line. `encrypt-value` prints its encrypted result
+without echoing the input. `decrypt` and `decrypt-value` intentionally print plaintext as their result; protect that output.
+The `load` goal escapes control characters in logged property names; decryption errors do not include ciphertext.
+
+This is a contract for the plugin's own messages, not a guarantee that Maven, other plugins, the shell or process listings
+hide command-line properties. Verbose Maven diagnostics can expose arguments supplied with `-D`, including credentials.
+Do not use real secrets in debug reproductions or assume this logging cleanup makes command-line arguments private.
+
+Placeholder boundaries are unchanged: the first suffix still ends a placeholder. For plaintext containing `)`, use
+non-colliding custom delimiters or the Base64 plaintext marker as documented above.
+
 ## Troubleshooting
+
+### `Error Decrypting: could not decrypt value. Check ...`
+The value was encrypted with different settings than the ones the goal is running with. Check the password first, then
+`jasypt.encryptor.algorithm`, `iv-generator-classname`, `key-obtention-iterations` and the other `jasypt.encryptor.*`
+settings, including the ones in your `application.properties` and in the active profile. `decrypt` tries every
+`ENC(...)` value in the file, so one value that was encrypted with another password makes the goal fail. Values encrypted
+with the defaults of an earlier major version can be converted with `jasypt:upgrade`: by default it reads values written
+with the key derivation defaults of versions before 6.0 (1000 iterations, and for AES-GCM with a password the format
+without a stored salt), and with `-Djasypt.plugin.old.major-version=2` the ones written with the 2.x defaults.
+
+### `No plugin found for prefix '.plugin.path=file'` or `Unknown lifecycle phase ".plugin.path=..."` on Windows
+PowerShell splits arguments such as `-Djasypt.plugin.path=file:...` at the first dot. Quote the whole argument, or run
+the command from `cmd`:
+
+```powershell
+mvn jasypt:encrypt "-Djasypt.plugin.path=file:src/main/resources/application.yml" "-Djasypt.encryptor.password=mypassword"
+```
 
 ### Missing Configuration
 If you get configuration errors, ensure:
@@ -266,11 +456,39 @@ mvn jasypt:encrypt -Djasypt.encryptor.password="${ENCRYPTION_PASSWORD}"
 mvn jasypt:load flyway:migrate -Djasypt.encryptor.password="${ENCRYPTION_PASSWORD}"
 ```
 
+## Building and Testing the Plugin
+
+```bash
+mvn -pl jasypt-maven-plugin -am verify
+```
+
+runs the unit tests (`src/test`), which execute every goal in-process, and then the integration tests (`src/it`), which
+run the goals of the freshly built plugin with a real Maven against small projects, one of them a Spring Boot
+application whose own test reads the file the plugin encrypted. The integration tests need the Maven that runs the build
+and can be skipped with `-Dinvoker.skip=true`.
+
+`mvn install -DskipTests` still runs the Invoker tests: they are separate from Surefire unit tests. For an artifact-only
+installation after validation, use `mvn install -DskipTests -Dinvoker.skip=true`. Library CI runs the full `verify`
+coverage before that installation; samples CI does not repeat the plugin fixtures while preparing its library dependency.
+
+The fixture builds use the isolated `target/local-repo`, with the outer Maven repository as a file-based dependency
+source. CI caches the isolated dependency repository, excluding this build's own artifacts. Each nested Maven invocation
+has a 180-second timeout. If a fixture fails while downloading dependencies with HTTP 429, that is Maven Central rate
+limiting, not a reason to remove the fixture's assertions.
+
+Library CI uses `mvn verify -Dinvoker.offline=true`. This leaves the outer dependency resolution and Invoker preparation
+online but runs child Maven builds offline using the isolated repository and its cached file-based fallback. The fixture
+suite tests local plugin behavior, not repository availability. When adding a fixture-only dependency, prepare it through
+the Invoker configuration so a cold isolated test repository also works.
+
 ## Requirements
 
-- Java 17 or higher
-- Maven 3.6 or higher
-- Spring Boot 3.5.0 or higher (for the underlying jasypt-spring-boot dependency)
+- Java 17 or higher to run Maven (the plugin is tested on Java 17, 21 and 25)
+- Maven 3.9 (the plugin is built against Maven 3.9.6 and tested with Maven 3.9; older versions are not tested)
+- The plugin runs on its own class path, with jasypt-spring-boot 6.0.0 and Spring Boot 4.2.0; `encrypt-value` and
+  `decrypt-value` also run in a directory without a project. The application that reads the encrypted values needs
+  jasypt-spring-boot with the same encryption settings; for version 6.0.0 of the library that means Spring Boot 4.0 or
+  higher.
 
 ## License
 

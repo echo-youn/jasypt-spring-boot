@@ -2,13 +2,19 @@ package com.ulisesbocchio.jasyptspringboot.caching;
 
 import com.ulisesbocchio.jasyptspringboot.EncryptablePropertyFilter;
 import com.ulisesbocchio.jasyptspringboot.EncryptablePropertyResolver;
+import com.ulisesbocchio.jasyptspringboot.exception.DecryptionException;
+import com.ulisesbocchio.jasyptspringboot.resolver.DefaultPropertyResolver;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.jasypt.exceptions.EncryptionOperationNotPossibleException;
 import org.springframework.core.env.PropertySource;
 
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * <p>CachingResolver class.</p>
@@ -19,6 +25,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Slf4j
 public class CachingResolver {
+    private static final ThreadLocal<Integer> RESOLUTION_DEPTH = ThreadLocal.withInitial(() -> 0);
+
     private final EncryptablePropertyResolver resolver;
     private final EncryptablePropertyFilter filter;
     /**
@@ -30,6 +38,8 @@ public class CachingResolver {
     @Getter
     private final PropertySource<?> delegate;
     private final ConcurrentHashMap<String, CachedValue> cache;
+    private final AtomicLong generation = new AtomicLong();
+    private final ThreadLocal<Set<String>> activeFilterEvaluations = new ThreadLocal<>();
 
     /**
      * <p>Constructor for CachingResolver.</p>
@@ -63,28 +73,92 @@ public class CachingResolver {
             return originalValue;
         }
 
+        Set<String> activeNames = activeFilterEvaluations.get();
+        boolean inFilterForName = activeNames != null && activeNames.contains(name);
+        if (!inFilterForName && !isIncludedByFilter(name)) {
+            if (cache.containsKey(name)) {
+                cache.remove(name);
+            }
+            return originalValue;
+        }
+
         CachedValue cachedValue = cache.get(name);
-        if (cachedValue != null && Objects.equals(originalValue, cachedValue.originValue)) {
+        if (cachedValue != null && cachedValue.generation == generation.get()
+                && Objects.equals(originalValue, cachedValue.originValue)
+                // A value left encrypted is only good for as long as another source overrides the property.
+                && (!cachedValue.undecryptable || resolver.isOverridden(delegate, name))) {
             // If the original property has not changed, it is safe to return the cached result.
+            if (!Objects.equals(cachedValue.originValue, cachedValue.resolvedValue)) {
+                DefaultPropertyResolver.markNestedDecryption();
+            }
             return cachedValue.resolvedValue;
         }
 
-        //originalValue must be String here
-        if (filter.shouldInclude(delegate, name)) {
-            String originStringValue = (String) originalValue;
-            String resolved = resolver.resolvePropertyValue(originStringValue);
-            CachedValue newCachedValue = new CachedValue(originStringValue, resolved);
-            //If the mapping relationship in the cache changes during
-            // the calculation process, then ignore it directly.
-            if (cachedValue == null) {
-                cache.putIfAbsent(name, newCachedValue);
-            } else {
-                cache.replace(name, cachedValue, newCachedValue);
+        if (inFilterForName) {
+            return originalValue;
+        }
+
+        // originalValue must be String here and filter included it
+        String originStringValue = (String) originalValue;
+        int depth = RESOLUTION_DEPTH.get();
+        long startGeneration = generation.get();
+        String resolved;
+        boolean undecryptable = false;
+        RESOLUTION_DEPTH.set(depth + 1);
+        try {
+            resolved = resolver.resolvePropertyValue(originStringValue);
+        } catch (DecryptionException | EncryptionOperationNotPossibleException e) {
+            if (!resolver.isOverridden(delegate, name)) {
+                throw e;
             }
-            //return the result calculated this time
+            // The environment never returns this value, so reading the source directly must not fail on it.
+            log.debug("Property '{}' of property source '{}' cannot be decrypted and is left as is: a property source of higher precedence overrides it", name, delegate.getName());
+            resolved = originStringValue;
+            undecryptable = true;
+        } finally {
+            if (depth == 0) {
+                RESOLUTION_DEPTH.remove();
+            } else {
+                RESOLUTION_DEPTH.set(depth);
+            }
+        }
+        if (depth > 0 || generation.get() != startGeneration) {
+            // Read while another property is being resolved on this thread, or while a cache refresh occurred
+            // concurrently: do not publish a potentially incomplete or stale-policy entry to the cache.
             return resolved;
         }
-        return originalValue;
+        if (!isIncludedByFilter(name)) {
+            cache.remove(name);
+            return resolved;
+        }
+        CachedValue newCachedValue = new CachedValue(originStringValue, resolved, undecryptable, startGeneration);
+        // If the mapping relationship in the cache changes during
+        // the calculation process, then ignore it directly.
+        if (cachedValue == null) {
+            cache.putIfAbsent(name, newCachedValue);
+        } else {
+            cache.replace(name, cachedValue, newCachedValue);
+        }
+        // return the result calculated this time
+        return resolved;
+    }
+
+    private boolean isIncludedByFilter(String name) {
+        Set<String> activeNames = activeFilterEvaluations.get();
+        boolean created = activeNames == null;
+        if (created) {
+            activeNames = new HashSet<>();
+            activeFilterEvaluations.set(activeNames);
+        }
+        activeNames.add(name);
+        try {
+            return filter.shouldInclude(delegate, name);
+        } finally {
+            activeNames.remove(name);
+            if (created || activeNames.isEmpty()) {
+                activeFilterEvaluations.remove();
+            }
+        }
     }
 
     /**
@@ -92,6 +166,7 @@ public class CachingResolver {
      */
     public void refresh() {
         log.info("CachingResolver cache refreshed");
+        generation.incrementAndGet();
         cache.clear();
     }
 
@@ -99,6 +174,8 @@ public class CachingResolver {
     static class CachedValue {
         private final String originValue;
         private final String resolvedValue;
+        private final boolean undecryptable;
+        private final long generation;
     }
 }
 

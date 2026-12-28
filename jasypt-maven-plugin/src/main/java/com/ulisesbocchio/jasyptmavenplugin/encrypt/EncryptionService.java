@@ -2,8 +2,14 @@ package com.ulisesbocchio.jasyptmavenplugin.encrypt;
 
 import lombok.extern.slf4j.Slf4j;
 import org.jasypt.encryption.StringEncryptor;
+import org.jasypt.exceptions.EncryptionOperationNotPossibleException;
 import org.jasypt.properties.EncryptableProperties;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -18,10 +24,10 @@ import static java.util.regex.Pattern.DOTALL;
  */
 @Slf4j
 public class EncryptionService {
-    private final StringEncryptor encryptor;
-    private final Pattern reCharsREP;
+    private static final Pattern LOGGABLE_KEY = Pattern.compile("[A-Za-z0-9_.-]+");
 
-    @SuppressWarnings("ReplaceAllDot")
+    private final StringEncryptor encryptor;
+
     /**
      * <p>Constructor for EncryptionService.</p>
      *
@@ -29,23 +35,21 @@ public class EncryptionService {
      */
     public EncryptionService(final StringEncryptor encryptor) {
         this.encryptor = encryptor;
-        String regExSpecialChars = "<([{\\^-=$!|]})?*+.>";
-        String regExSpecialCharsRE = regExSpecialChars.replaceAll(".", "\\\\$0");
-        this.reCharsREP = Pattern.compile("[" + regExSpecialCharsRE + "]");
-    }
-
-
-    private String quoteRegExSpecialChars(String s) {
-        Matcher m = reCharsREP.matcher(s);
-        return m.replaceAll("\\\\$0");
     }
 
     /**
-     * Replace all instance of pattern in the templateText, according to the replacer.
+     * A placeholder ends at the first suffix that follows its prefix, whatever comes after it. A value can therefore
+     * not contain the suffix.
+     */
+    private static Pattern firstSuffixPattern(final String prefix, final String suffix) {
+        return Pattern.compile(Pattern.quote(prefix) + "(.*?)" + Pattern.quote(suffix), DOTALL);
+    }
+
+    /**
+     * Replace every placeholder found by the pattern in the templateText, according to the replacer.
      *
      * @param templateText the template
-     * @param sourcePrefix property prefix
-     * @param sourceSuffix property suffix
+     * @param pattern      finds the placeholders; the value is the first capturing group
      * @param targetPrefix property prefix
      * @param targetSuffix property suffix
      * @param mutator      the replacement generator
@@ -53,26 +57,60 @@ public class EncryptionService {
      */
     private String replaceAll(
             final String templateText,
-            final String sourcePrefix,
-            final String sourceSuffix,
+            final Pattern pattern,
             final String targetPrefix,
             final String targetSuffix,
             final Function<String, String> mutator
     ) {
-      String regex = quoteRegExSpecialChars(sourcePrefix) + "(.*?)" + quoteRegExSpecialChars(sourceSuffix);
-      Pattern pattern = Pattern.compile(regex, DOTALL);
         Matcher matcher = pattern.matcher(templateText);
         StringBuffer result = new StringBuffer();
         String replacement;
+        int line = 1;
+        int counted = 0;
+        int previousEnd = 0;
         while (matcher.find()) {
             String matched = matcher.group(1);
             replacement = targetPrefix + mutator.apply(matched) + targetSuffix;
-            log.debug("Converting value {} to {}", matched, replacement);
+            if (log.isDebugEnabled()) {
+                line += lineBreaks(templateText, counted, matcher.start());
+                counted = matcher.start();
+                log.debug("Converting {}", describe(templateText, matcher.start(), previousEnd, line));
+            }
+            previousEnd = matcher.end();
             matcher.appendReplacement(result, "");
             result.append(replacement);
         }
         matcher.appendTail(result);
         return result.toString();
+    }
+
+    private static int lineBreaks(final String text, final int from, final int to) {
+        int count = 0;
+        for (int i = from; i < to; i++) {
+            if (text.charAt(i) == '\n') {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Identifies a conversion without including any of the value. If an earlier placeholder extends into this
+     * line, omit the key too: the text before this placeholder could itself be part of that earlier secret.
+     */
+    private static String describe(final String text, final int start, final int previousEnd, final int line) {
+        int lineStart = text.lastIndexOf('\n', start - 1) + 1;
+        if (previousEnd <= lineStart) {
+            String before = text.substring(lineStart, start);
+            int equals = before.indexOf('=');
+            int colon = before.indexOf(':');
+            int separator = equals < 0 ? colon : colon < 0 ? equals : Math.min(equals, colon);
+            String key = separator < 0 ? "" : before.substring(0, separator).trim();
+            if (LOGGABLE_KEY.matcher(key).matches()) {
+                return "the value of '" + key + "' on line " + line;
+            }
+        }
+        return "a value on line " + line;
     }
 
     /**
@@ -86,7 +124,7 @@ public class EncryptionService {
      * @param decryptSuffix a {@link java.lang.String} object
      */
     public String decrypt(final String input, String encryptPrefix, String encryptSuffix, String decryptPrefix, String decryptSuffix) {
-        return replaceAll(input, encryptPrefix, encryptSuffix, decryptPrefix, decryptSuffix, encryptor::decrypt);
+        return replaceAll(input, firstSuffixPattern(encryptPrefix, encryptSuffix), decryptPrefix, decryptSuffix, this::decryptValue);
     }
 
     /**
@@ -94,13 +132,19 @@ public class EncryptionService {
      *
      * @param value the value
      * @return decrypted value
+     * @throws java.lang.IllegalStateException if the value cannot be decrypted with the configured encryptor
      */
     public String decryptValue(String value) {
-        return encryptor.decrypt(value);
+        try {
+            return encryptor.decrypt(value);
+        } catch (EncryptionOperationNotPossibleException e) {
+            throw new IllegalStateException("could not decrypt value. Check that the password, the algorithm"
+                    + " and the other jasypt.encryptor.* settings are the ones the value was encrypted with", e);
+        }
     }
 
     /**
-     * Encrypt all placeholders in the input.
+     * Encrypt all placeholders in the input. A placeholder ends at the first suffix that follows its prefix.
      *
      * @param input the string to scan for placeholders and encrypt
      * @return the input with encrypted placeholders.
@@ -110,7 +154,23 @@ public class EncryptionService {
      * @param decryptSuffix a {@link java.lang.String} object
      */
     public String encrypt(final String input, String encryptPrefix, String encryptSuffix, String decryptPrefix, String decryptSuffix) {
-        return replaceAll(input, decryptPrefix, decryptSuffix, encryptPrefix, encryptSuffix, encryptor::encrypt);
+        return replaceAll(input, firstSuffixPattern(decryptPrefix, decryptSuffix), encryptPrefix, encryptSuffix,
+                this::encryptValue);
+    }
+
+    private static String decodePlaintext(String value) {
+        if (!value.startsWith("base64:")) {
+            return value;
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(Base64.getDecoder().decode(value.substring("base64:".length()))))
+                    .toString();
+        } catch (IllegalArgumentException | CharacterCodingException e) {
+            throw new IllegalArgumentException("Invalid base64 plaintext marker", e);
+        }
     }
 
     /**
@@ -120,7 +180,22 @@ public class EncryptionService {
      * @return encrypted value
      */
     public String encryptValue(String value) {
-        return encryptor.encrypt(value);
+        return encryptor.encrypt(decodePlaintext(value));
+    }
+
+    /**
+     * Re-encrypt all encrypted placeholders in the input: each one is decrypted by the old service and encrypted
+     * again by this one. The decrypted values never appear in the text, so they may contain anything.
+     *
+     * @param input         the string to scan for encrypted placeholders
+     * @param oldService    the service that can decrypt the placeholders as they are now
+     * @param encryptPrefix a {@link java.lang.String} object
+     * @param encryptSuffix a {@link java.lang.String} object
+     * @return the input with re-encrypted placeholders.
+     */
+    public String reencrypt(final String input, final EncryptionService oldService, String encryptPrefix, String encryptSuffix) {
+        return replaceAll(input, firstSuffixPattern(encryptPrefix, encryptSuffix), encryptPrefix, encryptSuffix,
+                value -> encryptor.encrypt(oldService.decryptValue(value)));
     }
 
     /**
